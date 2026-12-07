@@ -60,21 +60,31 @@ def _passage_matches_evidence(locator: LocatorReport, passage: RetrievedPassage)
     return float(overlap)
 
 
+DEFAULT_MODELS_BY_PROVIDER: dict[LLMProvider, str] = {
+    "mock": "mock-aiops-v1",
+    "anthropic": "claude-sonnet-4-20250514",
+    "openai": "gpt-4o-mini",
+    "local": "llama3.1",
+}
+
+
 class LLMClient:
     """Single swappable LLM interface with disk response caching and Instructor validation."""
 
     def __init__(
         self,
         provider: LLMProvider = "mock",
-        model: str = "mock-aiops-v1",
+        model: str | None = None,
         cache_dir: str | Path | None = "artifacts/llm_cache",
         base_url: str | None = None,
+        api_key: str | None = None,
         simulate_ungrounded_once: bool = False,
         ungrounded_rate: float = 1.0,
     ) -> None:
         self.provider = provider
-        self.model = model
+        self.model = model or DEFAULT_MODELS_BY_PROVIDER[provider]
         self.base_url = base_url
+        self.api_key = api_key
         self.simulate_ungrounded_once = simulate_ungrounded_once
         self.ungrounded_rate = ungrounded_rate
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -265,7 +275,12 @@ class LLMClient:
         if self.provider == "anthropic":
             import anthropic
 
-            client = instructor.from_anthropic(anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY")))
+            key_val = self.api_key or os.environ.get("ANTHROPIC_API_KEY")
+            if not key_val:
+                raise ValueError(
+                    "ANTHROPIC_API_KEY is not set. Provide an API key or switch LLM Provider to 'mock'."
+                )
+            client = instructor.from_anthropic(anthropic.Anthropic(api_key=key_val))
             out = client.messages.create(
                 model=self.model,
                 max_tokens=1024,
@@ -278,9 +293,14 @@ class LLMClient:
             kwargs = {}
             if self.provider == "local":
                 kwargs["base_url"] = self.base_url or os.environ.get("LOCAL_LLM_BASE_URL", "http://localhost:11434/v1")
-                kwargs["api_key"] = os.environ.get("OPENAI_API_KEY", "local")
+                kwargs["api_key"] = self.api_key or os.environ.get("OPENAI_API_KEY", "local")
             else:
-                kwargs["api_key"] = os.environ.get("OPENAI_API_KEY")
+                key_val = self.api_key or os.environ.get("OPENAI_API_KEY")
+                if not key_val:
+                    raise ValueError(
+                        "OPENAI_API_KEY is not set. Provide an API key or switch LLM Provider to 'mock'."
+                    )
+                kwargs["api_key"] = key_val
             client = instructor.from_openai(openai.OpenAI(**kwargs))
             out = client.chat.completions.create(
                 model=self.model,

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 from aiops.agent.graph import AIOpsAgentGraph
-from aiops.agent.llm import LLMClient
+from aiops.agent.llm import DEFAULT_MODELS_BY_PROVIDER, LLMClient
 from aiops.agent.locator import NormalBaselineStats
 from aiops.data.loaders import load_dataset
 from aiops.data.windowing import split_windows_chronological
@@ -34,8 +33,17 @@ def init_pipeline(dataset: str):
         max_lines=3000,
         use_cache=True,
     )
-    train_w, val_w, test_w = split_windows_chronological(parsed.windows)
-    det = xLSTMVAEDetector(vocab_size=parsed.vocab_size, epochs=4, hidden_dim=32, embed_dim=32)
+    windows = parsed.windows[:120]
+    train_w, val_w, test_w = split_windows_chronological(windows)
+    det = xLSTMVAEDetector(
+        vocab_size=parsed.vocab_size,
+        epochs=3,
+        batch_size=32,
+        lr=3e-3,
+        hidden_dim=24,
+        embed_dim=24,
+        latent_dim=8,
+    )
     det.fit(train_w, val_w)
     scores = det.score(test_w)
     preds = det.predict(test_w)
@@ -51,6 +59,20 @@ with st.sidebar:
     dataset = st.selectbox("Dataset", ["HDFS_v1", "BGL", "OpenStack"])
     mode = st.radio("Incident Source", ["Gold & Adversarial Suite", "Flagged Test Stream"])
     llm_provider = st.selectbox("LLM Provider", ["mock", "anthropic", "openai", "local"])
+    llm_model = DEFAULT_MODELS_BY_PROVIDER[llm_provider]  # type: ignore[index]
+    api_key_input = ""
+    base_url_input = ""
+    if llm_provider != "mock":
+        llm_model = st.text_input("Model Name", value=llm_model)
+        if llm_provider in ("anthropic", "openai"):
+            api_key_input = st.text_input(
+                f"{llm_provider.title()} API Key (or use env var)",
+                type="password",
+            )
+        else:
+            base_url_input = st.text_input("Local LLM Base URL", value="http://localhost:11434/v1")
+    else:
+        st.caption("Using deterministic offline mock LLM (no API key required).")
     eval_enabled = st.checkbox("Evaluator Grounding Check ON", value=True)
     sim_bad_once = st.checkbox("Simulate Ungrounded 1st Draft (Test Retry Loop)", value=False)
 
@@ -94,26 +116,33 @@ with col1:
                 "raw_line": selected_window.raw_lines,
             }
         ),
-        use_container_width=True,
+        width="stretch",
         height=240,
     )
 
 with col2:
     st.subheader("Stage 2: LangGraph Diagnosis & Grounding Trace")
     if st.button("Run Closed-Loop Diagnosis", type="primary"):
-        llm = LLMClient(
-            provider=llm_provider,  # type: ignore[arg-type]
-            cache_dir="artifacts/llm_cache",
-            simulate_ungrounded_once=sim_bad_once,
-        )
-        agent = AIOpsAgentGraph(
-            rag=rag,
-            llm=llm,
-            baseline_stats=baseline,
-            evaluator_enabled=eval_enabled,
-            trace_dir="artifacts/traces",
-        )
-        record = agent.diagnose(selected_window)
+        try:
+            llm = LLMClient(
+                provider=llm_provider,  # type: ignore[arg-type]
+                model=llm_model,
+                base_url=base_url_input or None,
+                api_key=api_key_input or None,
+                cache_dir="artifacts/llm_cache",
+                simulate_ungrounded_once=sim_bad_once,
+            )
+            agent = AIOpsAgentGraph(
+                rag=rag,
+                llm=llm,
+                baseline_stats=baseline,
+                evaluator_enabled=eval_enabled,
+                trace_dir="artifacts/traces",
+            )
+            record = agent.diagnose(selected_window)
+        except Exception as exc:
+            st.error(f"Diagnosis failed: {exc}")
+            st.stop()
 
         st.success(f"Trace ID: `{record.trace_id}` | Final Status: `{record.final_status}` | Retries: `{record.retry_count}`")
 
@@ -122,7 +151,7 @@ with col2:
             st.write("PELT Change Points (indices):", record.locator_report.change_point_indices)
             st.dataframe(
                 pd.DataFrame([sr.model_dump() for sr in record.locator_report.suspicious_ranges]),
-                use_container_width=True,
+                width="stretch",
             )
 
         with st.expander("2. Actor Hybrid RAG Passages (BM25 + Dense -> RRF k=60 -> Cross-Encoder)", expanded=False):
