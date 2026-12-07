@@ -1,0 +1,23 @@
+name: baselines_hdfs
+seed: 42
+output_dir: results
+data:
+  dataset: HDFS_v1
+  data_dir: data_cache
+  source: auto
+  subsample_blocks: 400
+  tokenizer_mode: drain
+  max_seq_len: 128
+detector:
+  model_type: lstm
+  embed_dim: 48
+  hidden_dim: 48
+  num_layers: 2
+  top_k: 5
+  epochs: 8
+  batch_size: 64
+  lr: 0.001
+agent:
+  llm_provider: mock
+  max_retries: 2
+  evaluator_enabled: true
